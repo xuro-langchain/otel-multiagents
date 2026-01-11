@@ -1,8 +1,9 @@
 """
-CrewAI MCP Server with OpenTelemetry Distributed Tracing
+CrewAI MCP Server with OpenTelemetry Tracing
 
-This MCP server exposes CrewAI crews as tools via HTTP with distributed tracing support.
-Uses standard OpenTelemetry context propagation (extract) to continue traces from orchestrator.
+This MCP server exposes CrewAI crews as tools via HTTP.
+Traces are sent to a separate LangSmith project (paypal-crewai-subagent) for clean separation.
+Includes metadata to reference the calling orchestrator for correlation.
 
 Based on: https://docs.langchain.com/langsmith/trace-with-opentelemetry
 """
@@ -16,9 +17,8 @@ from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.types import TextContent
 
-# OpenTelemetry for distributed tracing
-from opentelemetry import trace, context as otel_context
-from opentelemetry.propagate import extract
+# OpenTelemetry for tracing
+from opentelemetry import trace
 
 from openinference.instrumentation.crewai import CrewAIInstrumentor
 
@@ -29,7 +29,8 @@ from otel import setup_otel
 load_dotenv()
 
 # CRITICAL: Set up OTEL TracerProvider + LangSmith exporter BEFORE importing CrewAI
-tracer = setup_otel(service_name="crewai-mcp-server")
+# Use dedicated project for CrewAI traces
+tracer = setup_otel(service_name="crewai-mcp-server", project_name="paypal-crewai-subagent")
 
 # Instrument CrewAI with OpenInference, passing our tracer provider to avoid conflicts
 tracer_provider = trace.get_tracer_provider()
@@ -54,7 +55,7 @@ mcp = FastMCP("crewai-mcp-server")
 llm = ChatOpenAI(model=LLM_MODEL, temperature=LLM_TEMPERATURE)
 
 
-# Distributed tracing with clean metadata for LangSmith display
+# Trace crew execution with metadata for source tracking
 async def trace_crew(
     crew_name: str,
     tool_name: str,
@@ -64,22 +65,31 @@ async def trace_crew(
     ctx: Context
 ) -> str:
     """
-    Execute crew with distributed tracing (nested under orchestrator trace).
-    Adds clean metadata for better LangSmith UI display.
+    Execute crew with tracing. Adds metadata to reference calling orchestrator.
+
+    Creates a new trace in paypal-crewai-subagent project with metadata
+    linking back to the orchestrator trace.
     """
-    # Extract parent context for distributed tracing
+    # Extract calling source metadata from headers if present
+    calling_source = None
+    calling_trace_id = None
+
     request = ctx.request_context.request
     if request:
         headers = dict(request.headers)
-        parent_context = extract(headers)
-    else:
-        parent_context = None
+        # Look for custom headers from orchestrator
+        calling_source = headers.get("x-calling-source", "unknown")
+        calling_trace_id = headers.get("x-calling-trace-id")
 
-    # Start span nested under orchestrator trace
-    with tracer.start_as_current_span(f"crewai.{tool_name}", context=parent_context) as span:
+    # Start a new trace (not connected to orchestrator)
+    with tracer.start_as_current_span(f"crewai.{tool_name}") as span:
         # Add clean metadata for LangSmith UI using their convention
         span.set_attribute("langsmith.metadata.crew_name", crew_name)
         span.set_attribute("langsmith.metadata.tool_name", tool_name)
+        span.set_attribute("langsmith.metadata.calling_source", calling_source)
+        if calling_trace_id:
+            span.set_attribute("langsmith.metadata.orchestrator_trace_id", calling_trace_id)
+            span.set_attribute("langsmith.metadata.orchestrator_project", "paypal-multiagent")
 
         # Set clean inputs for LangSmith UI
         span.set_attribute("input.value", str(inputs))

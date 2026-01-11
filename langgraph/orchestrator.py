@@ -5,7 +5,8 @@ Supports both:
 1. MCP CrewAI tools (optional - for writing, complex workflows)
 2. Native Python tools (native research agent with OpenAI websearch)
 
-Integrates with LangSmith tracing via wrap_openai().
+Integrates with LangSmith tracing. CrewAI traces go to a separate project
+(paypal-crewai-subagent) with metadata linking back to orchestrator traces.
 
 Based on: https://docs.langchain.com/langsmith/trace-with-opentelemetry
 """
@@ -28,9 +29,8 @@ from langchain_core.tools import tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.interceptors import ToolCallInterceptor, MCPToolCallRequest, MCPToolCallResult
 
-# OpenTelemetry for distributed tracing
+# OpenTelemetry for tracing
 from opentelemetry import trace
-from opentelemetry.propagate import inject
 
 # Add parent directory to path for shared otel_setup
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -42,6 +42,7 @@ from native import research_agent
 load_dotenv()
 
 # Set up OTEL TracerProvider + LangSmith exporter
+# Uses paypal-multiagent project (from LANGSMITH_PROJECT env var)
 tracer = setup_otel(service_name="langgraph-orchestrator")
 
 
@@ -51,18 +52,30 @@ LLM_MODEL = "gpt-4o-mini"
 LLM_TEMPERATURE = 0
 
 
-# OTEL Context Propagation Interceptor for MCP tools
-class OTELContextPropagationInterceptor(ToolCallInterceptor):
-    """Injects OpenTelemetry trace context into HTTP headers for distributed tracing."""
+# Metadata Interceptor for MCP tools
+class SourceMetadataInterceptor(ToolCallInterceptor):
+    """Injects source metadata headers for correlation with orchestrator traces."""
+
+    def __init__(self, source_name: str = "langgraph-orchestrator"):
+        self.source_name = source_name
 
     async def __call__(
         self,
         request: MCPToolCallRequest,
         handler: Callable[[MCPToolCallRequest], Awaitable[MCPToolCallResult]],
     ) -> MCPToolCallResult:
-        """Inject OTEL trace context into request headers"""
+        """Inject source metadata into request headers"""
         headers = dict(request.headers or {})
-        inject(headers)
+
+        # Add calling source identifier
+        headers["x-calling-source"] = self.source_name
+
+        # Add current trace ID if available
+        current_span = trace.get_current_span()
+        if current_span and current_span.get_span_context().is_valid:
+            trace_id = format(current_span.get_span_context().trace_id, '032x')
+            headers["x-calling-trace-id"] = trace_id
+
         modified_request = request.override(headers=headers)
         return await handler(modified_request)
 
@@ -84,36 +97,10 @@ def native_research_tool(topic: str, depth: str = "comprehensive") -> str:
 
 
 def tool_node(native_tools, mcp_tools):
-    """Factory function that creates ToolNode - uses prebuilt ToolNode for native, custom for MCP"""
-
-    # If we only have native tools, use the prebuilt ToolNode (it handles @tool decorated functions)
-    if not mcp_tools:
-        return ToolNode(native_tools)
-
-    # If we have MCP tools, we need custom handling with OTEL spans
-    async def mixed_tool_node(state: OrchestratorState, config: RunnableConfig):
-        """Execute tool calls - native tools get auto-traced, MCP tools get explicit OTEL spans"""
-        messages = state["messages"]
-        tool_calls = messages[-1].tool_calls
-
-        results = []
-        for tc in tool_calls:
-            tool = next((t for t in native_tools + mcp_tools if t.name == tc["name"]), None)
-            if tool:
-                # MCP tools need an explicit span for distributed tracing
-                if tool in mcp_tools:
-                    with tracer.start_as_current_span(tc["name"]):
-                        tool_result = await tool.ainvoke(tc["args"], config=config)
-                else:
-                    # Native tools already traced by @tool decorator
-                    tool_result = await tool.ainvoke(tc["args"], config=config)
-
-                results.append(ToolMessage(
-                    content=str(tool_result),
-                    tool_call_id=tc["id"]
-                ))
-        return {"messages": results}
-    return mixed_tool_node
+    """Factory function that creates ToolNode - uses prebuilt ToolNode for all tools"""
+    # Use the prebuilt ToolNode for both native and MCP tools
+    # All tools get auto-traced by LangGraph's native support
+    return ToolNode(native_tools + mcp_tools)
 
 
 def should_continue(state: OrchestratorState) -> Literal["tools", "__end__"]:
@@ -224,8 +211,8 @@ async def run_orchestrator(task: str):
             "crewai": {
                 "transport": "streamable_http",
                 "url": CREWAI_MCP_URL
-            }}, 
-            tool_interceptors=[OTELContextPropagationInterceptor()])
+            }},
+            tool_interceptors=[SourceMetadataInterceptor(source_name="langgraph-orchestrator")])
         mcp_tools = await client.get_tools()
         print(f"✓ Loaded {len(mcp_tools)} MCP CrewAI tool(s)")
     except Exception as e:
@@ -245,32 +232,12 @@ async def run_orchestrator(task: str):
     # Create and compile the workflow
     orchestrator = create_workflow(native_tools, mcp_tools, llm_with_tools, system_prompt)
 
-
-    tracer = trace.get_tracer("langgraph-orchestrator")
-
-    with tracer.start_as_current_span("orchestrator") as span:
-        # Set input for the orchestrator span
-        span.set_attribute("input.value", task)
-        span.set_attribute("langsmith.metadata.task", "orchestration")
-
-        tool_config = {
-            "native_tools": [t.name for t in native_tools],
-            "mcp_tools": [t.name for t in mcp_tools],
-            "llm_model": LLM_MODEL,
-            "llm_temperature": LLM_TEMPERATURE,
-            "total_tool_count": len(all_tools)
-        }
-        span.add_event("custom.set_config", attributes=tool_config)
-
-        # Run the orchestrator with LangSmith callbacks (automatic tracing)
-        result = await orchestrator.ainvoke(
-            {"messages": [HumanMessage(content=task)]},
-            config={"run_name": "LangGraph-Mixed-Tools"}
-        )
-
-        # Set output for the orchestrator span
-        final_message = result["messages"][-1].content
-        span.set_attribute("output.value", final_message)
+    # Run the orchestrator with LangSmith callbacks (automatic tracing)
+    # The LangGraph-Mixed-Tools span will be the root
+    result = await orchestrator.ainvoke(
+        {"messages": [HumanMessage(content=task)]},
+        config={"run_name": "LangGraph-Mixed-Tools"}
+    )
 
     print(f"\n{'='*60}")
     print("Orchestrator Execution Complete")

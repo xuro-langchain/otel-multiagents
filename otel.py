@@ -14,14 +14,25 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 logging.getLogger('opentelemetry.attributes').setLevel(logging.ERROR)
 
 
-def setup_otel(service_name: str = "default-service"):
+def setup_otel(service_name: str = "default-service", project_name: str = None):
+    """
+    Set up OpenTelemetry with LangSmith exporter
+
+    Args:
+        service_name: Name of the service for the tracer
+        project_name: LangSmith project name (defaults to LANGSMITH_PROJECT env var)
+    """
     # Check if a provider already exists
     existing_provider = trace.get_tracer_provider()
+
+    # Use provided project_name or fall back to env var
+    langsmith_project = project_name or os.getenv("LANGSMITH_PROJECT", "default")
 
     # Only create and set a new provider if one doesn't exist yet
     # or if it's the default ProxyTracerProvider
     if existing_provider.__class__.__name__ == "ProxyTracerProvider":
         print(f"[OTEL] Creating new TracerProvider for {service_name}", file=sys.stderr)
+        print(f"[OTEL] LangSmith Project: {langsmith_project}", file=sys.stderr)
         # Create provider
         provider = TracerProvider()
         trace.set_tracer_provider(provider)
@@ -31,7 +42,7 @@ def setup_otel(service_name: str = "default-service"):
             endpoint="https://api.smith.langchain.com/otel/v1/traces",
             headers={
                 "x-api-key": os.getenv("LANGSMITH_API_KEY"),
-                "Langsmith-Project": os.getenv("LANGSMITH_PROJECT", "default")
+                "Langsmith-Project": langsmith_project
             }
         )
 
